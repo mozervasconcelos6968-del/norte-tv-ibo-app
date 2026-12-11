@@ -1,0 +1,175 @@
+# Build gratuito do APK do Norte tv (player Xtream Codes universal) via GitHub Actions.
+# Plano grátis do GitHub: 2.000 minutos/mês em repositório privado.
+# O app não tem painel nem Supabase: login/senha/DNS são digitados pelo
+# usuário no app e a autenticação é direta no Xtream.
+# Assinatura de release: com os secrets abaixo, o APK sai assinado com a
+# chave própria do app (a mesma do build local) e atualiza por cima de
+# versões anteriores sem desinstalar:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+#   ANDROID_KEY_PASSWORD
+# Sem esses secrets, o APK sai assinado com a chave de debug (instala
+# normalmente num celular sem o app, mas NÃO atualiza por cima de uma
+# versão assinada com outra chave sem desinstalar antes).
+# TMDB (banner Top 10): sem o secret EXPO_PUBLIC_TMDB_API_KEY o build sai
+# mesmo assim e só o banner não aparece — o resto funciona.
+
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # O padrão da action inclui o pacote 'tools', que não existe mais
+          # no repositório do Google e quebra o sdkmanager. Fixar a lista:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prebuild Android (gera pasta android/)
+        run: npx expo prebuild --platform android --non-interactive
+        env:
+          CI: "1"
+
+      # ANDROID TV / LEANBACK: o `npx expo prebuild` acima REGENERA a
+      # pasta android/ — por isso nada aqui é editado à mão em android/.
+      # Este passo aplica o patch no AndroidManifest.xml gerado:
+      #   1. copia o banner largo (assets/tv-banner.png, 1280x720) para
+      #      res/drawable/tv_banner.png — é o banner que o launcher da
+      #      TV mostra; o logo quadrado (ícone) ficaria esticado.
+      #   2. <uses-feature android.software.leanback required=false> —
+      #      com required=false o APK continua instalando no celular.
+      #   3. android:banner="@drawable/tv_banner" no <application>.
+      #   4. intent-filter LEANBACK_LAUNCHER na MainActivity, ao lado do
+      #      LAUNCHER normal — é o que faz o app aparecer como app de TV
+      #      na TV Box / Android TV.
+      #   5. <uses-feature android.hardware.touchscreen required=false>
+      #      (recomendado para apps de TV; não exige toque).
+      # O script falha se algum trecho esperado não for encontrado, para
+      # o build não sair silenciosamente sem o Leanback.
+      - name: Patch Android TV / Leanback (após o prebuild)
+        run: |
+          python3 - <<'PY'
+          import io, os, re, shutil, xml.etree.ElementTree as ET
+          os.makedirs('android/app/src/main/res/drawable', exist_ok=True)
+          shutil.copyfile('assets/tv-banner.png', 'android/app/src/main/res/drawable/tv_banner.png')
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = io.open(p, encoding='utf-8').read()
+          assert 'android.software.leanback' not in s, 'leanback ja presente no manifest'
+          assert 'android:banner' not in s, 'banner ja presente no manifest'
+          assert 'LEANBACK_LAUNCHER' not in s, 'LEANBACK_LAUNCHER ja presente no manifest'
+          # uses-features logo depois de <manifest ...> (antes de <application>)
+          s = s.replace('<application ', '<uses-feature android:name="android.software.leanback" android:required="false" />\n  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n  <application ', 1)
+          # banner no <application>
+          s = s.replace('<application ', '<application android:banner="@drawable/tv_banner" ', 1)
+          # intent-filter LEANBACK_LAUNCHER logo depois do LAUNCHER
+          m = re.search(
+              r'(<intent-filter>\s*<action android:name="android.intent.action.MAIN"\s*/>\s*<category android:name="android.intent.category.LAUNCHER"\s*/>\s*</intent-filter>)',
+              s)
+          assert m, 'intent-filter LAUNCHER nao encontrado no manifest'
+          leanback = (
+              m.group(1)
+              + '\n      <intent-filter>\n        <action android:name="android.intent.action.MAIN" />\n'
+              + '        <category android:name="android.intent.category.LEANBACK_LAUNCHER" />\n      </intent-filter>'
+          )
+          s = s[:m.start(1)] + leanback + s[m.end(1):]
+          ET.fromstring(s)  # manifest continua XML válido
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('Leanback aplicado: uses-feature + banner + LEANBACK_LAUNCHER')
+          PY
+
+      - name: Configure release signing (keystore próprio, se houver secrets)
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Sem secret ANDROID_KEYSTORE_BASE64: APK sai com assinatura de debug."
+            exit 0
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          python3 - <<'PY'
+          import io, re
+          p = 'android/app/build.gradle'
+          s = io.open(p, encoding='utf-8').read()
+          # 1) Adiciona o signingConfig release dentro de signingConfigs,
+          # logo apos o bloco debug (regex: nao depende da indentacao exata
+          # do template gerado pelo prebuild, que ja mudou uma vez).
+          m = re.search(r'(    signingConfigs \{\n        debug \{\n(?:.*\n)*?        \}\n)', s)
+          assert m, 'bloco signingConfigs/debug nao encontrado'
+          release_block = (
+              '        release {\n'
+              '            if (project.hasProperty(\'RELEASE_STORE_FILE\')) {\n'
+              '                storeFile file(RELEASE_STORE_FILE)\n'
+              '                storePassword RELEASE_STORE_PASSWORD\n'
+              '                keyAlias RELEASE_KEY_ALIAS\n'
+              '                keyPassword RELEASE_KEY_PASSWORD\n'
+              '            }\n'
+              '        }\n'
+          )
+          s = s[:m.end()] + release_block + s[m.end():]
+          # 2) O buildType release passa a usar o signingConfig release.
+          # No build.gradle gerado ha 2 ocorrencias de
+          # "signingConfig signingConfigs.debug" (debug e release); a do
+          # release e a ultima.
+          n = s.count('signingConfig signingConfigs.debug')
+          assert n == 2, f'esperava 2 ocorrencias de signingConfigs.debug, achei {n}'
+          i = s.rfind('signingConfig signingConfigs.debug')
+          s = s[:i] + 'signingConfig signingConfigs.release' + s[i + len('signingConfig signingConfigs.debug'):]
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('signing de release configurado no build.gradle')
+          PY
+          # O gradle.properties gerado pelo prebuild NAO termina com
+          # quebra de linha: sem o echo vazio abaixo, a primeira linha
+          # (RELEASE_STORE_FILE) grudaria na ultima linha do arquivo e a
+          # propriedade nao existiria (foi o que quebrou o build anterior:
+          # "SigningConfig release is missing required property storeFile").
+          {
+            echo ""
+            echo "RELEASE_STORE_FILE=release.keystore"
+            echo "RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "RELEASE_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> android/gradle.properties
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Build release APK
+        run: cd android && ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify APK (package, versão, assinatura)
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          ls -la "$APK"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          "$AAPT" dump badging "$APK" | grep -E "^(package|application-label|launchable-activity)"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: norte-tv-ibo-v1.0.0
+          path: android/app/build/outputs/apk/release/app-release.apk

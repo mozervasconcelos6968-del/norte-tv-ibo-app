@@ -1,0 +1,41 @@
+{
+  "expo": {
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#1a0505",
+        "foregroundImage": "./assets/adaptive-icon.png"
+      },
+      "package": "com.nortetv.ibo",
+      "permissions": [
+        "INTERNET",
+        "ACCESS_NETWORK_STATE"
+      ],
+      "versionCode": 1
+    },
+    "icon": "./assets/icon.png",
+    "name": "Norte tv",
+    "orientation": "landscape",
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "kotlinVersion": "1.9.25",
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "expo-navigation-bar",
+        {
+          "behavior": "overlay-swipe",
+          "visibility": "hidden"
+        }
+      ]
+    ],
+    "scheme": "norte-tv-ibo",
+    "slug": "norte-tv-ibo",
+    "userInterfaceStyle": "dark",
+    "version": "1.0.0"
+  }
+}

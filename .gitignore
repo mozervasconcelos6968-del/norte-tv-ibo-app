@@ -1,0 +1,7 @@
+node_modules/
+android/
+.keystore-pass
+*.keystore
+android/gradle.properties
+dist/
+.expo/
