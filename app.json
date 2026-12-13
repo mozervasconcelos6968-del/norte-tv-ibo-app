@@ -10,7 +10,7 @@
         "INTERNET",
         "ACCESS_NETWORK_STATE"
       ],
-      "versionCode": 2
+      "versionCode": 3
     },
     "icon": "./assets/icon.png",
     "name": "Norte tv",
@@ -36,6 +36,6 @@
     "scheme": "norte-tv-ibo",
     "slug": "norte-tv-ibo",
     "userInterfaceStyle": "dark",
-    "version": "1.0.1"
+    "version": "1.0.2"
   }
 }

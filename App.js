@@ -1,4 +1,4 @@
-// Norte tv v1.0.1 — interface estilo IBO Revenda, marca Norte tv.
+// Norte tv v1.0.2 — interface estilo IBO Revenda, marca Norte tv.
 // Pedido nº 1 do Painel Norte Tech: universal, laranja #ea580c sobre
 // fundo #1a0505, sem banner automatico de destaques.
 // Entrada UNIVERSAL: o usuário digita usuário + senha + DNS direto no app
@@ -24,6 +24,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import UpdateChecker from './updateChecker';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
 import * as NavigationBar from 'expo-navigation-bar';
@@ -2409,6 +2410,7 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <AppInner />
+      <UpdateChecker />
     </SafeAreaProvider>
   );
 }
