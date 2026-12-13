@@ -1,7 +1,8 @@
 # Build gratuito do APK do Norte tv (player Xtream Codes universal) via GitHub Actions.
 # Plano grátis do GitHub: 2.000 minutos/mês em repositório privado.
-# O app não tem painel nem Supabase: login/senha/DNS são digitados pelo
-# usuário no app e a autenticação é direta no Xtream.
+# Login universal: usuário/senha/DNS digitados no app, autenticação
+# direta no Xtream. O painel (Supabase) é lido só para o WhatsApp da
+# tela de login (RPC iptv_app_whatsapp), sem mudar o login.
 # Assinatura de release: com os secrets abaixo, o APK sai assinado com a
 # chave própria do app (a mesma do build local) e atualiza por cima de
 # versões anteriores sem desinstalar:
@@ -159,6 +160,13 @@ jobs:
 
       - name: Build release APK
         run: cd android && ./gradlew :app:assembleRelease --no-daemon
+        env:
+          # Leitura do WhatsApp do revendedor no painel (RPC publica).
+          # Sem esses secrets o app funciona igual; a tela de login usa
+          # a regra padrao (numero do dono no app dele, so texto no
+          # app vendido sem numero configurado).
+          EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
 
       - name: Verify APK (package, versão, assinatura)
         run: |
@@ -171,5 +179,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: norte-tv-ibo-v1.0.0
+          name: norte-tv-ibo-v1.0.1
           path: android/app/build/outputs/apk/release/app-release.apk

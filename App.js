@@ -1,4 +1,4 @@
-// Norte tv v1.0.0 — interface estilo IBO Revenda, marca Norte tv.
+// Norte tv v1.0.1 — interface estilo IBO Revenda, marca Norte tv.
 // Pedido nº 1 do Painel Norte Tech: universal, laranja #ea580c sobre
 // fundo #1a0505, sem banner automatico de destaques.
 // Entrada UNIVERSAL: o usuário digita usuário + senha + DNS direto no app
@@ -13,6 +13,7 @@ import {
   findNodeHandle,
   FlatList,
   Image,
+  Linking,
   Modal,
   Platform,
   ScrollView,
@@ -28,6 +29,7 @@ import { StatusBar } from 'expo-status-bar';
 import * as NavigationBar from 'expo-navigation-bar';
 import { VideoView, useVideoPlayer } from 'expo-video';
 import * as ScreenOrientation from 'expo-screen-orientation';
+import * as FileSystem from 'expo-file-system';
 import {
   getLiveCategories,
   getLiveStreams,
@@ -45,6 +47,23 @@ import {
 
 import { THEMES, getThemeById, DEFAULT_THEME_ID } from './theme';
 import { fetchTop10 } from './tmdb';
+import {
+  QUALITY_OPTIONS,
+  ASPECT_OPTIONS,
+  SUBTITLE_OPTIONS,
+  DEFAULT_SETTINGS,
+  normalizeSettings,
+  bufferOptionsForQuality,
+  pickSubtitleTrack,
+  formatMbps,
+  speedVerdict,
+  measureDownloadSpeed,
+} from './settings';
+import {
+  fetchPanelWhatsapp,
+  formatWhatsapp,
+  resolveDisplayWhatsapp,
+} from './panelClient';
 import appConfig from './app.json';
 
 // Versão exibida na tela inicial: lida do app.json (a mesma que define
@@ -61,6 +80,7 @@ const THEME_KEY = '@norteibo:theme';
 const SHOW_ADULT_KEY = '@norteibo:showAdult';
 const ADULT_PIN_KEY = '@norteibo:adultPin';
 const DEFAULT_ADULT_PIN = '0000';
+const SETTINGS_KEY = '@norteibo:settings';
 // Marca do app: fixa (sem painel) — { login, appName, themeId,
 // themeColors, logoUrl }. Fica salva no aparelho (ACTIVATION_KEY)
 // para a próxima abertura.
@@ -212,10 +232,51 @@ function Thumb({ uri, label, styles }) {
   );
 }
 
-function PlayerScreen({ url, title, onBack, onToggleTs, isTs, styles }) {
+function PlayerScreen({ url, title, onBack, onToggleTs, isTs, styles, settings }) {
+  const playerSettings = normalizeSettings(settings);
   const player = useVideoPlayer(url, (p) => {
+    try {
+      p.bufferOptions = bufferOptionsForQuality(playerSettings.quality);
+    } catch (e) {
+      // buffer padrão do player
+    }
     p.play();
   });
+  // Qualidade/formato/legenda das Configurações valem neste player:
+  // buffer conforme a qualidade e faixa de legenda conforme a
+  // preferência (quando o vídeo oferece legenda embutida).
+  useEffect(() => {
+    try {
+      player.bufferOptions = bufferOptionsForQuality(playerSettings.quality);
+    } catch (e) {
+      // buffer padrão do player
+    }
+    function applySubtitle() {
+      try {
+        player.subtitleTrack = pickSubtitleTrack(
+          player.availableSubtitleTracks,
+          playerSettings.subtitles
+        );
+      } catch (e) {
+        // sem legenda neste vídeo
+      }
+    }
+    applySubtitle();
+    let sub = null;
+    try {
+      sub = player.addListener('availableSubtitleTracksChange', applySubtitle);
+    } catch (e) {
+      // faixas de legenda não avisam neste aparelho
+    }
+    return () => {
+      try {
+        if (sub) sub.remove();
+      } catch (e) {
+        // sem inscrição para remover
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [player, playerSettings.quality, playerSettings.subtitles]);
   // Pausado ou tocando — sincronizado com o player (o evento
   // 'playingChange' também cobre pausa feita pelos controles nativos).
   const [paused, setPaused] = useState(false);
@@ -258,7 +319,7 @@ function PlayerScreen({ url, title, onBack, onToggleTs, isTs, styles }) {
           player={player}
           allowsFullscreen
           allowsPictureInPicture
-          contentFit="contain"
+          contentFit={playerSettings.aspect}
           nativeControls
         />
         {IS_TV ? (
@@ -301,6 +362,91 @@ function PlayerScreen({ url, title, onBack, onToggleTs, isTs, styles }) {
   );
 }
 
+// Cabeçalho (com busca) e coluna de categorias ficam FORA do
+// AppInner de propósito: componente definido dentro do AppInner é
+// recriado a cada render e o React remonta o campo de busca a cada
+// tecla — o teclado fechava enquanto a pessoa escrevia. Fora, o
+// campo é o mesmo durante a digitação inteira e o teclado fica aberto.
+function HeaderBar({ title, onBack, backLabel, search, setSearch, searchPlaceholder, styles, appName, validity, userLine, muted, onLogout }) {
+  return (
+    <View style={styles.header}>
+      <TvTouchable onPress={onBack} style={styles.backBtn}>
+        <Text style={styles.backBtnText}>‹ {backLabel || 'Início'}</Text>
+      </TvTouchable>
+      <View style={styles.headerCenter}>
+        <Text style={styles.headerTitle}>{appName}</Text>
+        <Text style={styles.headerSub}>
+          {validity}
+          {userLine}
+        </Text>
+      </View>
+      {search !== undefined ? (
+        <TvInput
+          style={styles.searchTop}
+          value={search}
+          onChangeText={setSearch}
+          placeholder={searchPlaceholder || 'Buscar...'}
+          placeholderTextColor={muted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="search"
+          blurOnSubmit={false}
+        />
+      ) : (
+        <View style={{ flex: 1.4 }} />
+      )}
+      <TvTouchable onPress={onLogout} style={styles.logoutBtn}>
+        <Text style={styles.logoutText}>Sair</Text>
+      </TvTouchable>
+    </View>
+  );
+}
+
+function CatColumn({ cats, catId, setCatId, counts, showFavs, styles, visibleLiveTotal, favsCount, liveCatCounts, onOpenCategory }) {
+  return (
+    <View style={styles.catCol}>
+      <Text style={styles.colTitle}>CATEGORIAS</Text>
+      <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+        <TvTouchable
+          style={[styles.catItem, catId === '' && styles.catItemActive]}
+          onPress={() => setCatId('')}
+        >
+          <Text style={[styles.catItemText, catId === '' && styles.catItemTextActive]} numberOfLines={1}>
+            Todas{counts ? ` (${visibleLiveTotal})` : ''}
+          </Text>
+        </TvTouchable>
+        {showFavs ? (
+          <TvTouchable
+            style={[styles.catItem, catId === '__fav' && styles.catItemActive]}
+            onPress={() => setCatId('__fav')}
+          >
+            <Text style={[styles.catItemText, catId === '__fav' && styles.catItemTextActive]} numberOfLines={1}>
+              ★ Favoritos ({favsCount})
+            </Text>
+          </TvTouchable>
+        ) : null}
+        {cats.map((c) => (
+          <TvTouchable
+            key={c.category_id}
+            style={[styles.catItem, String(catId) === String(c.category_id) && styles.catItemActive]}
+            onPress={() => onOpenCategory(c, setCatId)}
+          >
+            <Text
+              style={[styles.catItemText, String(catId) === String(c.category_id) && styles.catItemTextActive]}
+              numberOfLines={1}
+            >
+              {c.category_name}
+              {counts && liveCatCounts[String(c.category_id)]
+                ? ` (${liveCatCounts[String(c.category_id)]})`
+                : ''}
+            </Text>
+          </TvTouchable>
+        ))}
+      </ScrollView>
+    </View>
+  );
+}
+
 function AppInner() {
   // login | home | live | vod | series | fav | replay | episodes | player
   const [screen, setScreen] = useState('login');
@@ -329,6 +475,23 @@ function AppInner() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [booting, setBooting] = useState(true);
+  // WhatsApp exibido na tela de login: vem do painel pelo código
+  // gravado neste app. No app do dono vale o número dele; no app
+  // vendido sem número configurado fica '' e a tela mostra só o
+  // texto, sem número (nunca o número do dono).
+  const [displayWhatsapp, setDisplayWhatsapp] = useState(() => resolveDisplayWhatsapp(''));
+  useEffect(() => {
+    let alive = true;
+    fetchPanelWhatsapp().then((num) => {
+      if (alive) setDisplayWhatsapp(resolveDisplayWhatsapp(num));
+    });
+    return () => { alive = false; };
+  }, []);
+  // Configurações salvas no aparelho (qualidade/formato/legenda).
+  const [appSettings, setAppSettings] = useState(DEFAULT_SETTINGS);
+  const [speedTesting, setSpeedTesting] = useState(false);
+  const [speedResult, setSpeedResult] = useState('');
+  const [cacheMsg, setCacheMsg] = useState('');
 
   // Listas carregadas uma vez por seção (tudo de uma vez; filtro é local).
   const [liveCats, setLiveCats] = useState([]);
@@ -504,6 +667,12 @@ function AppInner() {
         if (savedPin) setAdultPin(savedPin);
       } catch (e) {
         // senha padrão 0000
+      }
+      try {
+        const rawSettings = await AsyncStorage.getItem(SETTINGS_KEY);
+        if (rawSettings) setAppSettings(normalizeSettings(JSON.parse(rawSettings)));
+      } catch (e) {
+        // configurações padrão
       }
       try {
         const rawFav = await AsyncStorage.getItem(FAVS_KEY);
@@ -902,6 +1071,64 @@ function AppInner() {
     }
   }
 
+  // Salva uma configuração (qualidade/formato/legenda) no aparelho.
+  function updateSetting(key, value) {
+    const next = normalizeSettings({ ...appSettings, [key]: value });
+    setAppSettings(next);
+    AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(next)).catch(() => {});
+  }
+
+  // Teste de velocidade da internet (download de arquivo de teste).
+  async function runSpeedTest() {
+    if (speedTesting) return;
+    setSpeedTesting(true);
+    setSpeedResult('Medindo…');
+    try {
+      const mbps = await measureDownloadSpeed();
+      setSpeedResult(formatMbps(mbps) + ' — ' + speedVerdict(mbps));
+    } catch (e) {
+      setSpeedResult('Não deu para medir. Confira a internet e tente de novo.');
+    } finally {
+      setSpeedTesting(false);
+    }
+  }
+
+  // Limpar cache: apaga arquivos temporários do app e chaves de cache
+  // salvas. NÃO apaga login, favoritos, tema, PIN nem configurações.
+  async function clearCache() {
+    let removed = 0;
+    try {
+      if (FileSystem.cacheDirectory) {
+        const names = await FileSystem.readDirectoryAsync(FileSystem.cacheDirectory);
+        for (const name of names) {
+          try {
+            await FileSystem.deleteAsync(FileSystem.cacheDirectory + name, { idempotent: true });
+            removed += 1;
+          } catch (e) {
+            // arquivo em uso fica para a próxima
+          }
+        }
+      }
+    } catch (e) {
+      // sem pasta de cache neste aparelho
+    }
+    try {
+      const keys = await AsyncStorage.getAllKeys();
+      const cacheKeys = keys.filter((k) => /cache/i.test(k));
+      if (cacheKeys.length) {
+        await AsyncStorage.multiRemove(cacheKeys);
+        removed += cacheKeys.length;
+      }
+    } catch (e) {
+      // nada salvo para limpar
+    }
+    setCacheMsg(
+      removed
+        ? 'Cache limpo (' + removed + (removed === 1 ? ' item removido' : ' itens removidos') + '). Login e favoritos continuam salvos.'
+        : 'Cache já estava limpo. Login e favoritos continuam salvos.'
+    );
+  }
+
   // Troca o tema na hora (vale para todas as telas) e salva no aparelho.
   // A troca manual vale nesta sessão; na próxima abertura, a marca do
   // app volta a ter prioridade.
@@ -1229,6 +1456,97 @@ function AppInner() {
     );
   }
 
+  // Linha de opções das Configurações (botões focáveis no controle).
+  function OptionRow({ title, options, value, onPick }) {
+    return (
+      <View style={styles.settingsBox}>
+        <Text style={styles.settingsTitle}>{title}</Text>
+        <View style={styles.optionRow}>
+          {options.map((o) => (
+            <TvTouchable
+              key={o.id}
+              style={[styles.optionBtn, value === o.id && styles.optionBtnActive]}
+              onPress={() => onPick(o.id)}
+            >
+              <Text style={[styles.optionBtnText, value === o.id && styles.optionBtnTextActive]}>
+                {o.label}
+              </Text>
+            </TvTouchable>
+          ))}
+        </View>
+        <Text style={styles.settingsHint}>
+          {(options.find((o) => o.id === value) || {}).hint || ''}
+        </Text>
+      </View>
+    );
+  }
+
+  // Configurações completas (tela cheia, rolável, D-pad): qualidade,
+  // formato da tela, legenda, PIN adulto, limpar cache, teste de
+  // velocidade e tema. Tudo salvo no aparelho.
+  function SettingsPanel() {
+    return (
+      <View style={styles.settingsOverlay}>
+        <View style={styles.settingsHead}>
+          <Text style={styles.settingsHeadTitle}>⚙ Configurações</Text>
+          <TvTouchable style={styles.settingsClose} onPress={() => setShowThemes(false)}>
+            <Text style={styles.settingsCloseText}>✕ Fechar</Text>
+          </TvTouchable>
+        </View>
+        <ScrollView contentContainerStyle={styles.settingsScroll}>
+          <OptionRow
+            title="🎞 Qualidade do vídeo"
+            options={QUALITY_OPTIONS}
+            value={appSettings.quality}
+            onPick={(v) => updateSetting('quality', v)}
+          />
+          <OptionRow
+            title="🖥 Formato da tela"
+            options={ASPECT_OPTIONS}
+            value={appSettings.aspect}
+            onPick={(v) => updateSetting('aspect', v)}
+          />
+          <OptionRow
+            title="💬 Legenda"
+            options={SUBTITLE_OPTIONS}
+            value={appSettings.subtitles}
+            onPick={(v) => updateSetting('subtitles', v)}
+          />
+          <View style={styles.settingsBox}>
+            <Text style={styles.settingsTitle}>🎨 Tema do app</Text>
+            <ThemeRow />
+          </View>
+          <AdultSettings />
+          <View style={styles.settingsBox}>
+            <Text style={styles.settingsTitle}>🚀 Teste de velocidade da internet</Text>
+            <TvTouchable
+              style={[styles.settingsBtn, speedTesting && styles.btnDisabled]}
+              disabled={speedTesting}
+              onPress={runSpeedTest}
+            >
+              {speedTesting ? (
+                <ActivityIndicator color={NAVY} />
+              ) : (
+                <Text style={styles.settingsBtnText}>Testar velocidade</Text>
+              )}
+            </TvTouchable>
+            {speedResult ? <Text style={styles.settingsHint}>{speedResult}</Text> : null}
+          </View>
+          <View style={styles.settingsBox}>
+            <Text style={styles.settingsTitle}>🧹 Cache do aplicativo</Text>
+            <TvTouchable style={styles.settingsBtn} onPress={clearCache}>
+              <Text style={styles.settingsBtnText}>Limpar cache</Text>
+            </TvTouchable>
+            {cacheMsg ? <Text style={styles.settingsHint}>{cacheMsg}</Text> : null}
+          </View>
+          <Text style={styles.settingsVersion}>
+            {APP_NAME} • versão {APP_VERSION} • PIN adulto padrão 0000 (troque acima)
+          </Text>
+        </ScrollView>
+      </View>
+    );
+  }
+
   // Modais de senha (desbloqueio e troca de senha). O Modal do React
   // Native abre por cima de qualquer tela; o JSX fica montado nas telas
   // de conteúdo e na inicial (inserido como {pinModals}).
@@ -1335,81 +1653,6 @@ function AppInner() {
     </>
   );
 
-  function HeaderBar({ title, onBack, backLabel, search, setSearch, searchPlaceholder }) {
-    return (
-      <View style={styles.header}>
-        <TvTouchable onPress={onBack} style={styles.backBtn}>
-          <Text style={styles.backBtnText}>‹ {backLabel || 'Início'}</Text>
-        </TvTouchable>
-        <View style={styles.headerCenter}>
-          <Text style={styles.headerTitle}>{APP_NAME}</Text>
-          <Text style={styles.headerSub}>
-            {validity}
-            {userLine}
-          </Text>
-        </View>
-        {search !== undefined ? (
-          <TvInput
-            style={styles.searchTop}
-            value={search}
-            onChangeText={setSearch}
-            placeholder={searchPlaceholder || 'Buscar...'}
-            placeholderTextColor={MUTED}
-          />
-        ) : (
-          <View style={{ flex: 1.4 }} />
-        )}
-        <TvTouchable onPress={logout} style={styles.logoutBtn}>
-          <Text style={styles.logoutText}>Sair</Text>
-        </TvTouchable>
-      </View>
-    );
-  }
-
-  function CatColumn({ cats, catId, setCatId, counts, showFavs }) {
-    return (
-      <View style={styles.catCol}>
-        <Text style={styles.colTitle}>CATEGORIAS</Text>
-        <ScrollView showsVerticalScrollIndicator={false}>
-          <TvTouchable
-            style={[styles.catItem, catId === '' && styles.catItemActive]}
-            onPress={() => setCatId('')}
-          >
-            <Text style={[styles.catItemText, catId === '' && styles.catItemTextActive]} numberOfLines={1}>
-              Todas{counts ? ` (${visibleLiveTotal})` : ''}
-            </Text>
-          </TvTouchable>
-          {showFavs ? (
-            <TvTouchable
-              style={[styles.catItem, catId === '__fav' && styles.catItemActive]}
-              onPress={() => setCatId('__fav')}
-            >
-              <Text style={[styles.catItemText, catId === '__fav' && styles.catItemTextActive]} numberOfLines={1}>
-                ★ Favoritos ({favs.length})
-              </Text>
-            </TvTouchable>
-          ) : null}
-          {cats.map((c) => (
-            <TvTouchable
-              key={c.category_id}
-              style={[styles.catItem, String(catId) === String(c.category_id) && styles.catItemActive]}
-              onPress={() => openCategory(c, setCatId)}
-            >
-              <Text
-                style={[styles.catItemText, String(catId) === String(c.category_id) && styles.catItemTextActive]}
-                numberOfLines={1}
-              >
-                {c.category_name}
-                {counts && liveCatCounts[String(c.category_id)]
-                  ? ` (${liveCatCounts[String(c.category_id)]})`
-                  : ''}
-              </Text>
-            </TvTouchable>
-          ))}
-        </ScrollView>
-      </View>
-    );
-  }
 
   if (booting) {
     return (
@@ -1429,6 +1672,7 @@ function AppInner() {
           title={playing.title}
           isTs={isTs}
           styles={styles}
+          settings={appSettings}
           onBack={() => setScreen(playerReturn || 'home')}
           onToggleTs={
             playing.live && creds
@@ -1453,7 +1697,7 @@ function AppInner() {
       <SafeAreaView style={styles.container}>
         <StatusBar hidden />
         {pinModals}
-        <HeaderBar title="Séries" backLabel="Séries" onBack={() => setScreen('series')} />
+        <HeaderBar styles={styles} appName={APP_NAME} validity={validity} userLine={userLine} muted={MUTED} onLogout={logout} title="Séries" backLabel="Séries" onBack={() => setScreen('series')} />
         {loadingSeries ? (
           <ActivityIndicator size="large" color={GOLD} style={{ marginTop: 40 }} />
         ) : (
@@ -1511,6 +1755,7 @@ function AppInner() {
         <StatusBar hidden />
         <ScrollView contentContainerStyle={styles.loginWrap}>
           <View style={styles.loginCard}>
+            <View style={styles.loginBrand}>
             {theme.logo && !logoBroken ? (
               <Image
                 source={theme.logo}
@@ -1521,6 +1766,34 @@ function AppInner() {
             ) : null}
             <Text style={styles.logoText}>{APP_NAME}</Text>
             <Text style={styles.loginSub}>Digite usuário, senha e DNS para assistir</Text>
+            {displayWhatsapp ? (
+              <TvTouchable
+                style={styles.whatsappBtn}
+                onPress={() =>
+                  Linking.openURL('https://wa.me/' + displayWhatsapp).catch(() => {})
+                }
+              >
+                <Text style={styles.whatsappBtnText}>
+                  Contate o revendedor para obter seu acesso
+                </Text>
+                <Text style={styles.whatsappNumber}>
+                  {'WhatsApp: ' + formatWhatsapp(displayWhatsapp)}
+                </Text>
+              </TvTouchable>
+            ) : (
+              <Text style={styles.whatsappOnlyText}>
+                Contate o revendedor para obter seu acesso
+              </Text>
+            )}
+            <TvTouchable onPress={() => setShowThemes(!showThemes)} style={styles.themeLink}>
+              <Text style={styles.themeLinkText}>🎨 Mudar tema do app</Text>
+            </TvTouchable>
+            {showThemes ? <ThemeRow /> : null}
+            <Text style={styles.loginNote}>
+              Seus dados ficam salvos só no seu celular. Nenhuma senha fica no aplicativo.
+            </Text>
+            </View>
+            <View style={styles.loginForm}>
 
             <Text style={styles.label}>Usuário</Text>
             <TvInput
@@ -1570,13 +1843,7 @@ function AppInner() {
             >
               {busy ? <ActivityIndicator color={NAVY} /> : <Text style={styles.btnText}>ENTRAR</Text>}
             </TvTouchable>
-            <TvTouchable onPress={() => setShowThemes(!showThemes)} style={styles.themeLink}>
-              <Text style={styles.themeLinkText}>🎨 Mudar tema do app</Text>
-            </TvTouchable>
-            {showThemes ? <ThemeRow /> : null}
-            <Text style={styles.loginNote}>
-              Seus dados ficam salvos só no seu celular. Nenhuma senha fica no aplicativo.
-            </Text>
+            </View>
           </View>
         </ScrollView>
       </SafeAreaView>
@@ -1654,12 +1921,7 @@ function AppInner() {
             <Text style={styles.versionText}>v{APP_VERSION}</Text>
           </View>
         </View>
-        {showThemes ? (
-          <>
-            <ThemeRow />
-            <AdultSettings />
-          </>
-        ) : null}
+        {showThemes ? <SettingsPanel /> : null}
         {error ? <Text style={[styles.error, { marginHorizontal: 16 }]}>{error}</Text> : null}
         {homeNotice ? (
           <View style={styles.noticeBox}>
@@ -1842,7 +2104,7 @@ function AppInner() {
       <SafeAreaView style={styles.container}>
         <StatusBar hidden />
         {pinModals}
-        <HeaderBar
+        <HeaderBar styles={styles} appName={APP_NAME} validity={validity} userLine={userLine} muted={MUTED} onLogout={logout}
           title="TV ao Vivo"
           onBack={() => setScreen('home')}
           search={liveSearch}
@@ -1854,7 +2116,7 @@ function AppInner() {
           <ActivityIndicator size="large" color={GOLD} style={{ marginTop: 40 }} />
         ) : (
           <View style={styles.threeCol}>
-            <CatColumn cats={visibleLiveCats} catId={liveCatId} setCatId={setLiveCatId} counts showFavs />
+            <CatColumn styles={styles} visibleLiveTotal={visibleLiveTotal} favsCount={favs.length} liveCatCounts={liveCatCounts} onOpenCategory={openCategory} cats={visibleLiveCats} catId={liveCatId} setCatId={setLiveCatId} counts showFavs />
             <View style={styles.midCol}>
               <Text style={styles.colTitle}>
                 CANAIS{liveFiltered.length ? ` (${liveFiltered.length})` : ''}
@@ -1863,6 +2125,7 @@ function AppInner() {
                 data={liveFiltered}
                 keyExtractor={(it) => String(it.stream_id)}
                 showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
                 removeClippedSubviews={false}
                 ListEmptyComponent={<Text style={styles.empty}>Nenhum canal por aqui.</Text>}
                 renderItem={({ item }) => {
@@ -1991,7 +2254,7 @@ function AppInner() {
       <SafeAreaView style={styles.container}>
         <StatusBar hidden />
         {pinModals}
-        <HeaderBar
+        <HeaderBar styles={styles} appName={APP_NAME} validity={validity} userLine={userLine} muted={MUTED} onLogout={logout}
           title={isVod ? 'Filmes' : 'Séries'}
           onBack={() => setScreen('home')}
           search={search}
@@ -2003,7 +2266,7 @@ function AppInner() {
           <ActivityIndicator size="large" color={GOLD} style={{ marginTop: 40 }} />
         ) : (
           <View style={styles.twoCol}>
-            <CatColumn cats={cats} catId={catId} setCatId={setCat} />
+            <CatColumn styles={styles} visibleLiveTotal={visibleLiveTotal} favsCount={favs.length} liveCatCounts={liveCatCounts} onOpenCategory={openCategory} cats={cats} catId={catId} setCatId={setCat} />
             <View style={styles.gridCol}>
               <Text style={styles.colTitle}>
                 {isVod ? 'FILMES' : 'SÉRIES'}
@@ -2014,6 +2277,7 @@ function AppInner() {
                 numColumns={4}
                 keyExtractor={(it) => String(it.stream_id || it.series_id)}
                 showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
                 removeClippedSubviews={false}
                 columnWrapperStyle={styles.gridRow}
                 ListEmptyComponent={<Text style={styles.empty}>Nada por aqui ainda.</Text>}
@@ -2057,7 +2321,7 @@ function AppInner() {
       <SafeAreaView style={styles.container}>
         <StatusBar hidden />
         {pinModals}
-        <HeaderBar title="Favoritos" onBack={() => setScreen('home')} />
+        <HeaderBar styles={styles} appName={APP_NAME} validity={validity} userLine={userLine} muted={MUTED} onLogout={logout} title="Favoritos" onBack={() => setScreen('home')} />
         {loadingList ? (
           <ActivityIndicator size="large" color={GOLD} style={{ marginTop: 40 }} />
         ) : !hasAnyFav ? (
@@ -2112,7 +2376,7 @@ function AppInner() {
     return (
       <SafeAreaView style={styles.container}>
         <StatusBar hidden />
-        <HeaderBar title="Replay" onBack={() => setScreen('home')} />
+        <HeaderBar styles={styles} appName={APP_NAME} validity={validity} userLine={userLine} muted={MUTED} onLogout={logout} title="Replay" onBack={() => setScreen('home')} />
         <View style={[styles.center, { paddingHorizontal: 32 }]}>
           <Text style={styles.replayIcon}>↻</Text>
           <Text style={styles.replayTitle}>Replay em breve</Text>
@@ -2189,24 +2453,73 @@ function makeStyles(c) {
   tvInputFocused: { borderWidth: 2, borderColor: GOLD },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   bootText: { color: GOLD, fontWeight: 'bold', fontSize: 22, marginTop: 12, letterSpacing: 3 },
-  loginWrap: { flexGrow: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
-  loginCard: { width: '100%', maxWidth: 480 },
-  logoImg: { width: 96, height: 96, alignSelf: 'center' },
-  logoText: { color: TEXT, fontSize: 28, fontWeight: 'bold', textAlign: 'center', marginTop: 12, letterSpacing: 3 },
-  loginSub: { color: MUTED, textAlign: 'center', marginTop: 6, marginBottom: 20 },
-  label: { color: TEXT, fontWeight: 'bold', marginBottom: 6, marginTop: 12 },
+  // Login em duas colunas (marca/WhatsApp | campos): ocupa a tela
+  // inteira do celular deitado sem rolar; na TV sobe pela escala T.
+  loginWrap: { flexGrow: 1, justifyContent: 'center', alignItems: 'stretch', paddingHorizontal: 24, paddingVertical: 12 },
+  loginCard: { flex: 1, width: '100%', flexDirection: 'row', alignItems: 'center' },
+  loginBrand: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingRight: 20 },
+  loginForm: { flex: 1.15, justifyContent: 'center' },
+  logoImg: { width: 72 * T, height: 72 * T, alignSelf: 'center' },
+  logoText: { color: TEXT, fontSize: 24 * T, fontWeight: 'bold', textAlign: 'center', marginTop: 8, letterSpacing: 3 },
+  loginSub: { color: MUTED, textAlign: 'center', marginTop: 4, fontSize: 13 * T },
+  label: { color: TEXT, fontWeight: 'bold', marginBottom: 4, marginTop: 9, fontSize: 14 * T },
   input: {
     backgroundColor: CARD, color: TEXT, borderRadius: 10, paddingHorizontal: 14,
-    paddingVertical: 12 * T, fontSize: 16 * T, borderWidth: 1, borderColor: BORDER,
+    paddingVertical: 9 * T, fontSize: 15 * T, borderWidth: 1, borderColor: BORDER,
   },
-  error: { color: RED, marginTop: 14, textAlign: 'center' },
+  error: { color: RED, marginTop: 10, textAlign: 'center', fontSize: 13 * T },
   btn: {
     backgroundColor: GOLD, borderRadius: 10, paddingVertical: 14,
     alignItems: 'center', marginTop: 22, paddingHorizontal: 28,
   },
   btnDisabled: { opacity: 0.6 },
   btnText: { color: ON_ACCENT, fontWeight: 'bold', fontSize: 16 * T, letterSpacing: 1 },
-  loginNote: { color: MUTED, textAlign: 'center', marginTop: 16, fontSize: 13 },
+  loginNote: { color: MUTED, textAlign: 'center', marginTop: 10, fontSize: 11 * T },
+  whatsappBtn: {
+    backgroundColor: '#128C4B', borderRadius: 10, paddingVertical: 10 * T,
+    alignItems: 'center', marginTop: 14, paddingHorizontal: 16, alignSelf: 'stretch',
+  },
+  whatsappBtnText: { color: '#FFFFFF', fontWeight: 'bold', fontSize: 14 * T, textAlign: 'center' },
+  whatsappNumber: { color: '#FFFFFF', fontSize: 14 * T, marginTop: 2, textAlign: 'center' },
+  whatsappOnlyText: {
+    color: MUTED, textAlign: 'center', marginTop: 14, fontSize: 14 * T, fontWeight: 'bold',
+  },
+  // Configurações (tela cheia sobre a home, rolável, foco D-pad).
+  settingsOverlay: {
+    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+    backgroundColor: NAVY_DARK, zIndex: 50, elevation: 50,
+  },
+  settingsHead: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 18, paddingTop: 12, paddingBottom: 6,
+  },
+  settingsHeadTitle: { color: TEXT, fontSize: 20 * T, fontWeight: 'bold' },
+  settingsClose: {
+    backgroundColor: CARD, borderRadius: 10, borderWidth: 1, borderColor: BORDER,
+    paddingHorizontal: 16, paddingVertical: 9 * T,
+  },
+  settingsCloseText: { color: GOLD, fontWeight: 'bold', fontSize: 14 * T },
+  settingsScroll: { paddingHorizontal: 18, paddingBottom: 24 },
+  settingsBox: {
+    backgroundColor: CARD, borderRadius: 12, borderWidth: 1, borderColor: BORDER,
+    marginTop: 10, padding: 14,
+  },
+  settingsTitle: { color: TEXT, fontSize: 16 * T, fontWeight: 'bold', marginBottom: 8 },
+  settingsHint: { color: MUTED, fontSize: 13 * T, marginTop: 8 },
+  optionRow: { flexDirection: 'row', flexWrap: 'wrap' },
+  optionBtn: {
+    backgroundColor: NAVY, borderRadius: 10, borderWidth: 1, borderColor: BORDER,
+    paddingHorizontal: 14, paddingVertical: 10 * T, marginRight: 8, marginBottom: 8,
+  },
+  optionBtnActive: { backgroundColor: GOLD, borderColor: GOLD },
+  optionBtnText: { color: TEXT, fontWeight: 'bold', fontSize: 14 * T },
+  optionBtnTextActive: { color: ON_ACCENT },
+  settingsBtn: {
+    backgroundColor: GOLD, borderRadius: 10, paddingVertical: 12 * T,
+    alignItems: 'center', paddingHorizontal: 20, alignSelf: 'flex-start',
+  },
+  settingsBtnText: { color: ON_ACCENT, fontWeight: 'bold', fontSize: 15 * T },
+  settingsVersion: { color: MUTED, textAlign: 'center', marginTop: 16, fontSize: 12 * T },
   header: {
     flexDirection: 'row', alignItems: 'center',
     paddingHorizontal: 14, paddingTop: 8, paddingBottom: 8,
@@ -2419,10 +2732,10 @@ function makeStyles(c) {
   playerBtnText: { color: TEXT, fontWeight: 'bold' },
   playerTitle: { color: TEXT, flex: 1, textAlign: 'center', marginHorizontal: 10, fontWeight: 'bold' },
   // Seletor de temas (login + tela inicial).
-  themeRow: { flexDirection: 'row', justifyContent: 'center', paddingHorizontal: 16, marginTop: 4 },
+  themeRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', paddingHorizontal: 8, marginTop: 4 },
   themeCard: {
-    width: 150, backgroundColor: CARD, borderRadius: 12, padding: 10,
-    marginHorizontal: 6, borderWidth: 1, borderColor: BORDER, alignItems: 'center',
+    width: 104, backgroundColor: CARD, borderRadius: 12, padding: 8,
+    marginHorizontal: 4, marginBottom: 8, borderWidth: 1, borderColor: BORDER, alignItems: 'center',
   },
   themeCardActive: { borderColor: GOLD, borderWidth: 2, backgroundColor: CARD_LIGHT },
   themeSwatches: { flexDirection: 'row', marginBottom: 6 },
@@ -2433,7 +2746,7 @@ function makeStyles(c) {
   themeBtn: { backgroundColor: CARD, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 8, marginRight: 8 },
   themeBtnText: { color: GOLD, fontWeight: 'bold' },
   headerBtns: { flexDirection: 'row', alignItems: 'center' },
-  themeLink: { alignItems: 'center', marginTop: 14 },
+  themeLink: { alignItems: 'center', marginTop: 10, paddingVertical: 6 },
   themeLinkText: { color: GOLD, fontWeight: 'bold', fontSize: 14 },
   // Bloqueio por senha do conteúdo adulto (modal + ajustes).
   pinOverlay: {
