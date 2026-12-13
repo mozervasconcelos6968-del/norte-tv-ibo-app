@@ -1,5 +1,5 @@
-// Norte tv v1.0.2 — interface estilo IBO Revenda, marca Norte tv.
-// Pedido nº 1 do Painel Norte Tech: universal, laranja #ea580c sobre
+// IBO v1.0.3 — nome exibido e icone IBO (sem marca Norte TV).
+// Universal, laranja #ea580c sobre
 // fundo #1a0505, sem banner automatico de destaques.
 // Entrada UNIVERSAL: o usuário digita usuário + senha + DNS direto no app
 // e autentica no Xtream — sem painel, sem cadastro, sem Supabase.
@@ -616,10 +616,10 @@ function AppInner() {
     }
     return {
       ...base,
-      appName: (activation && activation.appName) || base.appName,
+      appName: 'IBO', // fixo: ignora marca antiga salva ("NORTE TV") de versoes anteriores
       // Sem logo remota, usa o logo local do tema (assets/icon.png):
       // o cabeçalho mostra a logo do app.
-      logo: activation && activation.logoUrl ? { uri: activation.logoUrl } : base.logo,
+      logo: base.logo, // logo IBO local fixa (ignora logo antiga salva)
       colors,
     };
   }, [themeId, manualThemeId, activation]);
@@ -790,7 +790,7 @@ function AppInner() {
       // próxima abertura.
       const brand = {
         login: u,
-        appName: 'NORTE TV',
+        appName: 'IBO',
         themeId: 'norte',
         themeColors: null,
         logoUrl: '',

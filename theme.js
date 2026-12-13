@@ -1,4 +1,4 @@
-// Temas do app Norte tv (pedido nº 1 do Painel Norte Tech): o padrão
+// Temas do app IBO: o padrão
 // continua laranja #ea580c sobre fundo vermelho bem escuro #1a0505;
 // vermelho e verde são opções das Configurações (salvas no aparelho).
 // `colors.gold` e a cor de destaque/botoes; `colors.navy`/`navyDark`
@@ -6,8 +6,8 @@
 export const THEMES = [
   {
     id: 'norte',
-    name: 'Norte tv',
-    appName: 'NORTE TV',
+    name: 'IBO',
+    appName: 'IBO',
     colors: {
       navy: '#2A0A0A',
       navyDark: '#1A0505',
@@ -27,7 +27,7 @@ export const THEMES = [
   {
     id: 'vermelho',
     name: 'Vermelho',
-    appName: 'NORTE TV',
+    appName: 'IBO',
     colors: {
       navy: '#3A0A0A',
       navyDark: '#0F0505',
@@ -47,7 +47,7 @@ export const THEMES = [
   {
     id: 'verde',
     name: 'Verde',
-    appName: 'NORTE TV',
+    appName: 'IBO',
     colors: {
       navy: '#0A2E1F',
       navyDark: '#04120B',

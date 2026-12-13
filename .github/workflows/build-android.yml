@@ -179,5 +179,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: norte-tv-ibo-v1.0.2
+          name: norte-tv-ibo-v1.0.3
           path: android/app/build/outputs/apk/release/app-release.apk
