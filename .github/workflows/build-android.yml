@@ -180,5 +180,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           retention-days: 3
-          name: norte-tv-ibo-v1.0.3
+          name: ibo-v1.1.0
           path: android/app/build/outputs/apk/release/app-release.apk

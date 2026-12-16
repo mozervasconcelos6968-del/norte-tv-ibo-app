@@ -1,4 +1,5 @@
-// IBO v1.0.3 — nome exibido e icone IBO (sem marca Norte TV).
+// IBO v1.1.0 — lista M3U direta no app (colar URL, sem painel),
+// além do login Xtream de antes. Nome exibido e icone IBO.
 // Universal, laranja #ea580c sobre
 // fundo #1a0505, sem banner automatico de destaques.
 // Entrada UNIVERSAL: o usuário digita usuário + senha + DNS direto no app
@@ -65,6 +66,8 @@ import {
   formatWhatsapp,
   resolveDisplayWhatsapp,
 } from './panelClient';
+import * as Clipboard from 'expo-clipboard';
+import { fetchM3uPlaylist, normalizeM3uUrl } from './m3u';
 import appConfig from './app.json';
 
 // Versão exibida na tela inicial: lida do app.json (a mesma que define
@@ -471,6 +474,11 @@ function AppInner() {
   // DNS digitada pelo usuário (login universal): endereço do painel
   // Xtream dele (ex.: http://seupainel.com:8080).
   const [dns, setDns] = useState('');
+  // Modo de entrada: 'xtream' (usuário/senha/DNS) ou 'm3u' (colar a
+  // URL da lista direto no app, sem painel).
+  const [loginMode, setLoginMode] = useState('xtream');
+  const [m3uUrl, setM3uUrl] = useState('');
+  const [m3uName, setM3uName] = useState('');
   const [creds, setCreds] = useState(null);
   const [userInfo, setUserInfo] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -699,7 +707,17 @@ function AppInner() {
         const raw = await AsyncStorage.getItem(CREDS_KEY);
         if (raw) {
           const c = JSON.parse(raw);
-          if (c.username && c.password && c.dns) {
+          if (c.mode === 'm3u' && c.m3uUrl) {
+            // Lista M3U salva: baixa de novo e entra direto.
+            setLoginMode('m3u');
+            setM3uUrl(c.m3uUrl || '');
+            setM3uName(c.name || '');
+            try {
+              await doM3uLogin(c.m3uUrl, c.name || '', true);
+            } catch (e) {
+              setError(e.message || 'Falha ao carregar a lista salva');
+            }
+          } else if (c.username && c.password && c.dns) {
             setUsername(c.username || '');
             setPassword(c.password || '');
             setDns(c.dns || '');
@@ -818,6 +836,70 @@ function AppInner() {
     }
   }
 
+  // Entrada por LISTA M3U direta: cola a URL, o app baixa a lista,
+  // separa canais/filmes/séries e salva a URL no aparelho (na próxima
+  // abertura entra sozinho). Sem painel, sem cadastro.
+  function applyM3uData(parsed) {
+    setLiveCats(parsed.live.categories);
+    setLiveItems(parsed.live.streams);
+    setLiveLoaded(true);
+    setVodCats(parsed.vod.categories);
+    setVodItems(parsed.vod.streams);
+    setVodLoaded(true);
+    setSeriesCats(parsed.series.categories);
+    setSeriesItems(parsed.series.streams);
+    setSeriesLoaded(true);
+  }
+
+  async function doM3uLogin(rawUrl, name, silent) {
+    setError('');
+    setBusy(true);
+    try {
+      const url = normalizeM3uUrl(rawUrl);
+      if (!url) throw new Error('Cole a URL da lista M3U.');
+      const parsed = await fetchM3uPlaylist(url);
+      const listName = (name || '').trim() || 'Minha lista';
+      const brand = {
+        login: listName,
+        appName: 'IBO',
+        themeId: 'norte',
+        themeColors: null,
+        logoUrl: '',
+      };
+      setActivation(brand);
+      setManualThemeId(null);
+      try {
+        await AsyncStorage.setItem(ACTIVATION_KEY, JSON.stringify(brand));
+      } catch (e) {
+        // marca fica só nesta sessão
+      }
+      const c = { mode: 'm3u', m3uUrl: url, name: listName };
+      setCreds(c);
+      setUserInfo({ username: listName, m3uTotal: parsed.total });
+      await AsyncStorage.setItem(CREDS_KEY, JSON.stringify(c));
+      applyM3uData(parsed);
+      setLiveCatId('');
+      setLiveSearch('');
+      setSelected(null);
+      setScreen('home');
+      return parsed;
+    } catch (e) {
+      if (!silent) setError(e.message || 'Falha ao carregar a lista');
+      throw e;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Recarrega a lista M3U salva (botão Recarregar / seção vazia).
+  async function reloadM3u() {
+    if (!creds || creds.mode !== 'm3u') return null;
+    const parsed = await fetchM3uPlaylist(creds.m3uUrl);
+    applyM3uData(parsed);
+    setUserInfo({ username: creds.name || 'Minha lista', m3uTotal: parsed.total });
+    return { categories: parsed.live.categories, streams: parsed.live.streams };
+  }
+
   // Top 10 da semana (TMDB): filmes e séries em alta, para o carrossel
   // da tela inicial. Carrega uma vez por sessão; em falha (sem chave,
   // sem internet, TMDB fora) devolve vazio e a área do banner some —
@@ -849,6 +931,15 @@ function AppInner() {
 
   async function loadLive() {
     if (!creds) return null;
+    if (creds.mode === 'm3u') {
+      if (liveLoaded) return { categories: liveCats, streams: liveItems };
+      try {
+        return await reloadM3u();
+      } catch (e) {
+        setError(e.message || 'Falha ao carregar a lista');
+        return null;
+      }
+    }
     if (liveLoaded) return { categories: liveCats, streams: liveItems };
     if (loadingRef.current.has('live')) return null;
     loadingRef.current.add('live');
@@ -873,6 +964,7 @@ function AppInner() {
 
   async function loadVod() {
     if (!creds || vodLoaded || loadingRef.current.has('vod')) return;
+    if (creds.mode === 'm3u') return; // já veio junto com a lista
     loadingRef.current.add('vod');
     setLoadingList(true);
     try {
@@ -893,6 +985,7 @@ function AppInner() {
 
   async function loadSeriesList() {
     if (!creds || seriesLoaded || loadingRef.current.has('series')) return;
+    if (creds.mode === 'm3u') return; // já veio junto com a lista
     loadingRef.current.add('series');
     setLoadingList(true);
     try {
@@ -984,6 +1077,8 @@ function AppInner() {
     setSelected(null);
     setPassword('');
     setDns('');
+    // A URL da lista M3U fica preenchida para facilitar trocar/voltar,
+    // mas não entra sozinha na próxima abertura (credencial apagada).
     setScreen('login');
   }
 
@@ -995,7 +1090,14 @@ function AppInner() {
     // Atualizar recarrega também o Top 10 da semana.
     top10LoadedRef.current = false;
     loadTop10();
-    if (creds) {
+    if (creds && creds.mode === 'm3u') {
+      try {
+        await reloadM3u();
+        setHomeNotice('Lista atualizada.');
+      } catch (e) {
+        setError(e.message || 'Falha ao atualizar a lista');
+      }
+    } else if (creds) {
       setLiveLoaded(false);
       setVodLoaded(false);
       setSeriesLoaded(false);
@@ -1007,6 +1109,10 @@ function AppInner() {
   // devolver guia; nesse caso o painel direito mostra "indisponível".
   const fetchEpg = useCallback(
     async (streamId) => {
+      if (!creds || creds.mode === 'm3u') {
+        setEpg({ loading: false, current: null, next: null });
+        return;
+      }
       const mySeq = ++epgSeq.current;
       setEpg({ loading: true, current: null, next: null });
       try {
@@ -1243,10 +1349,11 @@ function AppInner() {
 
 
   function playLive(item) {
-    setIsTs(false);
+    setIsTs(!!(item.directUrl && /\.ts(\?|$)/i.test(item.directUrl)));
     setPlayerReturn('live');
     setPlaying({
-      url: liveStreamUrl(creds.dns, creds.username, creds.password, item.stream_id, false),
+      url: item.directUrl || liveStreamUrl(creds.dns, creds.username, creds.password, item.stream_id, false),
+      directUrl: item.directUrl || '',
       title: item.name,
       live: true,
       streamId: item.stream_id,
@@ -1257,7 +1364,7 @@ function AppInner() {
   function playVod(item) {
     setPlayerReturn('vod');
     setPlaying({
-      url: vodStreamUrl(creds.dns, creds.username, creds.password, item.stream_id, item.container_extension),
+      url: item.directUrl || vodStreamUrl(creds.dns, creds.username, creds.password, item.stream_id, item.container_extension),
       title: item.name,
       live: false,
     });
@@ -1265,6 +1372,12 @@ function AppInner() {
   }
 
   async function openSeries(item) {
+    if (item.m3uEpisodes) {
+      // Série da lista M3U: episódios já agrupados, sem buscar nada.
+      setSeriesDetail({ info: { info: {}, episodes: item.m3uEpisodes }, series: item });
+      setScreen('episodes');
+      return;
+    }
     setLoadingSeries(true);
     setError('');
     try {
@@ -1281,7 +1394,7 @@ function AppInner() {
   function playEpisode(ep) {
     setPlayerReturn('episodes');
     setPlaying({
-      url: seriesEpisodeUrl(creds.dns, creds.username, creds.password, ep.id, ep.container_extension),
+      url: ep.directUrl || seriesEpisodeUrl(creds.dns, creds.username, creds.password, ep.id, ep.container_extension),
       title: `${seriesDetail.series.name} — ${ep.title || 'Episódio ' + ep.episode_num}`,
       live: false,
     });
@@ -1389,9 +1502,11 @@ function AppInner() {
 
   // Na tela inicial mostra a validade da conta (Xtream).
   const validity =
-    userInfo && userInfo.exp_date
-      ? `Validade da lista: ${fmtExp(userInfo.exp_date)}`
-      : 'IPTV';
+    creds && creds.mode === 'm3u'
+      ? `Lista M3U${userInfo && userInfo.m3uTotal ? ` • ${userInfo.m3uTotal} itens` : ''}`
+      : userInfo && userInfo.exp_date
+        ? `Validade da lista: ${fmtExp(userInfo.exp_date)}`
+        : 'IPTV';
   const userLine = userInfo && userInfo.username ? ` • ${userInfo.username}` : '';
 
   // Seletor dos 3 temas (nome + prévia das cores). Aparece na tela de
@@ -1680,10 +1795,18 @@ function AppInner() {
               ? () => {
                   const nextTs = !isTs;
                   setIsTs(nextTs);
-                  setPlaying({
-                    ...playing,
-                    url: liveStreamUrl(creds.dns, creds.username, creds.password, playing.streamId, nextTs),
-                  });
+                  if (playing.directUrl) {
+                    // Lista M3U: troca .m3u8 <-> .ts no próprio link.
+                    const swapped = nextTs
+                      ? playing.directUrl.replace(/\.m3u8(\?|$)/i, '.ts$1')
+                      : playing.directUrl.replace(/\.ts(\?|$)/i, '.m3u8$1');
+                    setPlaying({ ...playing, url: swapped, directUrl: swapped });
+                  } else {
+                    setPlaying({
+                      ...playing,
+                      url: liveStreamUrl(creds.dns, creds.username, creds.password, playing.streamId, nextTs),
+                    });
+                  }
                 }
               : null
           }
@@ -1766,7 +1889,11 @@ function AppInner() {
               />
             ) : null}
             <Text style={styles.logoText}>{APP_NAME}</Text>
-            <Text style={styles.loginSub}>Digite usuário, senha e DNS para assistir</Text>
+            <Text style={styles.loginSub}>
+              {loginMode === 'm3u'
+                ? 'Cole a URL da sua lista M3U para assistir'
+                : 'Digite usuário, senha e DNS para assistir'}
+            </Text>
             {displayWhatsapp ? (
               <TvTouchable
                 style={styles.whatsappBtn}
@@ -1795,7 +1922,71 @@ function AppInner() {
             </Text>
             </View>
             <View style={styles.loginForm}>
+            <View style={styles.modeRow}>
+              <TvTouchable
+                style={[styles.modeBtn, loginMode === 'xtream' && styles.modeBtnActive]}
+                onPress={() => { setLoginMode('xtream'); setError(''); }}
+              >
+                <Text style={[styles.modeBtnText, loginMode === 'xtream' && styles.modeBtnTextActive]}>
+                  Usuário e senha
+                </Text>
+              </TvTouchable>
+              <TvTouchable
+                style={[styles.modeBtn, loginMode === 'm3u' && styles.modeBtnActive]}
+                onPress={() => { setLoginMode('m3u'); setError(''); }}
+              >
+                <Text style={[styles.modeBtnText, loginMode === 'm3u' && styles.modeBtnTextActive]}>
+                  Lista M3U
+                </Text>
+              </TvTouchable>
+            </View>
 
+            {loginMode === 'm3u' ? (
+              <>
+                <Text style={styles.label}>Nome da lista (opcional)</Text>
+                <TvInput
+                  style={styles.input}
+                  value={m3uName}
+                  onChangeText={setM3uName}
+                  placeholder="ex.: Minha lista"
+                  placeholderTextColor={MUTED}
+                  autoCorrect={false}
+                />
+                <Text style={styles.label}>URL da lista M3U</Text>
+                <TvInput
+                  style={styles.input}
+                  value={m3uUrl}
+                  onChangeText={setM3uUrl}
+                  placeholder="http://servidor:8080/get.php?username=...&password=...&type=m3u_plus"
+                  placeholderTextColor={MUTED}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="url"
+                />
+                <TvTouchable
+                  style={styles.pasteBtn}
+                  onPress={async () => {
+                    try {
+                      const txt = await Clipboard.getStringAsync();
+                      if (txt && txt.trim()) {
+                        setM3uUrl(txt.trim());
+                        setError('');
+                      } else {
+                        setError('Nada copiado. Copie o link da lista e toque em Colar URL.');
+                      }
+                    } catch (e) {
+                      setError('Não deu para colar. Cole o link no campo acima.');
+                    }
+                  }}
+                >
+                  <Text style={styles.pasteBtnText}>📋 Colar URL da lista</Text>
+                </TvTouchable>
+                <Text style={styles.loginNote}>
+                  A lista fica salva neste aparelho e entra sozinha na próxima abertura.
+                </Text>
+              </>
+            ) : (
+              <>
             <Text style={styles.label}>Usuário</Text>
             <TvInput
               style={styles.input}
@@ -1829,12 +2020,23 @@ function AppInner() {
               keyboardType="url"
             />
 
+              </>
+            )}
+
             {error ? <Text style={styles.error}>{error}</Text> : null}
 
             <TvTouchable
               style={[styles.btn, busy && styles.btnDisabled]}
               disabled={busy}
               onPress={() => {
+                if (loginMode === 'm3u') {
+                  if (!m3uUrl.trim()) {
+                    setError('Cole a URL da lista M3U.');
+                    return;
+                  }
+                  doM3uLogin(m3uUrl, m3uName, false).catch(() => {});
+                  return;
+                }
                 if (!username.trim() || !password || !dns.trim()) {
                   setError('Preencha usuário, senha e DNS.');
                   return;
@@ -1842,7 +2044,11 @@ function AppInner() {
                 doLogin(username, password, dns, false).catch(() => {});
               }}
             >
-              {busy ? <ActivityIndicator color={NAVY} /> : <Text style={styles.btnText}>ENTRAR</Text>}
+              {busy ? (
+                <ActivityIndicator color={NAVY} />
+              ) : (
+                <Text style={styles.btnText}>{loginMode === 'm3u' ? 'CARREGAR LISTA' : 'ENTRAR'}</Text>
+              )}
             </TvTouchable>
             </View>
           </View>
@@ -2477,6 +2683,19 @@ function makeStyles(c) {
   btnDisabled: { opacity: 0.6 },
   btnText: { color: ON_ACCENT, fontWeight: 'bold', fontSize: 16 * T, letterSpacing: 1 },
   loginNote: { color: MUTED, textAlign: 'center', marginTop: 10, fontSize: 11 * T },
+  modeRow: { flexDirection: 'row', gap: 10, marginBottom: 4 },
+  modeBtn: {
+    flex: 1, backgroundColor: CARD, borderRadius: 10, borderWidth: 1,
+    borderColor: BORDER, paddingVertical: 10 * T, alignItems: 'center',
+  },
+  modeBtnActive: { backgroundColor: GOLD, borderColor: GOLD },
+  modeBtnText: { color: TEXT, fontWeight: 'bold', fontSize: 14 * T },
+  modeBtnTextActive: { color: ON_ACCENT },
+  pasteBtn: {
+    backgroundColor: CARD, borderRadius: 10, borderWidth: 1, borderColor: GOLD,
+    paddingVertical: 10 * T, alignItems: 'center', marginTop: 12,
+  },
+  pasteBtnText: { color: GOLD, fontWeight: 'bold', fontSize: 14 * T },
   whatsappBtn: {
     backgroundColor: '#128C4B', borderRadius: 10, paddingVertical: 10 * T,
     alignItems: 'center', marginTop: 14, paddingHorizontal: 16, alignSelf: 'stretch',
