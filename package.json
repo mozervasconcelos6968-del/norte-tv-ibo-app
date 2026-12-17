@@ -25,5 +25,5 @@
     "start": "expo start",
     "ios": "expo run:ios"
   },
-  "version": "1.1.1"
+  "version": "1.1.2"
 }

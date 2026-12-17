@@ -7,7 +7,7 @@ import { AppState, Linking, Modal, Text, TouchableOpacity, View } from 'react-na
 
 const APP_SLUG = 'ibo';
 const APP_NAME = 'IBO';
-const APP_VERSION_CODE = 5;
+const APP_VERSION_CODE = 7;
 const UPDATE_URL = 'https://mozervasconcelos6968-del.github.io/norte-tv-painel-iptv/versoes-apps.json';
 
 export default function UpdateChecker() {

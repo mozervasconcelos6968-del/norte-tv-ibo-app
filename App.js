@@ -1,4 +1,6 @@
-// IBO v1.1.1 — lista M3U rápida (cache no aparelho + filtros pré-calculados), sem contato do dono, assinatura © Norte Coders.
+// IBO v1.1.2 — M3U grande sem travar: leitura em pedaços com progresso,
+// cache compacto (abrir de novo não reparseia a lista), sem rebaixar a
+// lista a cada abertura. Sem contato do dono, assinatura © Norte Coders.
 // IBO v1.1.0 — lista M3U direta no app (colar URL, sem painel),
 // além do login Xtream de antes. Nome exibido e icone IBO.
 // Universal, laranja #ea580c sobre
@@ -68,7 +70,13 @@ import {
   resolveDisplayWhatsapp,
 } from './panelClient';
 import * as Clipboard from 'expo-clipboard';
-import { fetchM3uPlaylist, normalizeM3uUrl, parseCachedM3u } from './m3u';
+import {
+  fetchM3uPlaylist,
+  normalizeM3uUrl,
+  parseCachedM3uAsync,
+  serializeM3uCache,
+  reviveM3uCache,
+} from './m3u';
 import appConfig from './app.json';
 
 // Versão exibida na tela inicial: lida do app.json (a mesma que define
@@ -157,16 +165,26 @@ function TvInput(props) {
 // (sem diferenciar maiúsculas/minúsculas nem acentos). Não há nenhuma
 // lista de conteúdo no app: a decisão é só pelo nome que vem do painel.
 // Vale para TV ao vivo, filmes e séries.
-const ADULT_TERMS = ['adult', 'xxx', 'porn', '+18', '18+', 'erotic', 'erótico', 'sexo'];
+// Termos já normalizados (sem acento): antes cada item da lista
+// normalizava os 8 termos de novo — numa lista de 100 mil itens
+// eram ~800 mil normalizações só para esconder o adulto.
+const ADULT_TERMS = ['adult', 'xxx', 'porn', '+18', '18+', 'erotic', 'erotico', 'sexo'];
 
 function normText(s) {
   return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
+const adultNameCache = new Map();
 function isAdultCategoryName(name) {
-  const n = normText(name);
-  if (!n) return false;
-  return ADULT_TERMS.some((t) => n.includes(normText(t)));
+  const key = name || '';
+  let v = adultNameCache.get(key);
+  if (v === undefined) {
+    const n = normText(key);
+    v = !!n && ADULT_TERMS.some((t) => n.includes(t));
+    if (adultNameCache.size > 4000) adultNameCache.clear();
+    adultNameCache.set(key, v);
+  }
+  return v;
 }
 
 // Termos que identificam uma categoria de esporte (nome da categoria
@@ -409,31 +427,44 @@ function HeaderBar({ title, onBack, backLabel, search, setSearch, searchPlacehol
 }
 
 function CatColumn({ cats, catId, setCatId, counts, showFavs, styles, visibleLiveTotal, favsCount, liveCatCounts, onOpenCategory }) {
+  // FlatList (virtualizada): lista grande tem centenas de categorias
+  // e o ScrollView antigo montava TODAS de uma vez ao abrir a seção.
   return (
     <View style={styles.catCol}>
       <Text style={styles.colTitle}>CATEGORIAS</Text>
-      <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-        <TvTouchable
-          style={[styles.catItem, catId === '' && styles.catItemActive]}
-          onPress={() => setCatId('')}
-        >
-          <Text style={[styles.catItemText, catId === '' && styles.catItemTextActive]} numberOfLines={1}>
-            Todas{counts ? ` (${visibleLiveTotal})` : ''}
-          </Text>
-        </TvTouchable>
-        {showFavs ? (
+      <FlatList
+        data={cats}
+        keyExtractor={(c) => String(c.category_id)}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        removeClippedSubviews
+        initialNumToRender={16}
+        maxToRenderPerBatch={16}
+        windowSize={7}
+        ListHeaderComponent={
+          <>
+            <TvTouchable
+              style={[styles.catItem, catId === '' && styles.catItemActive]}
+              onPress={() => setCatId('')}
+            >
+              <Text style={[styles.catItemText, catId === '' && styles.catItemTextActive]} numberOfLines={1}>
+                Todas{counts ? ` (${visibleLiveTotal})` : ''}
+              </Text>
+            </TvTouchable>
+            {showFavs ? (
+              <TvTouchable
+                style={[styles.catItem, catId === '__fav' && styles.catItemActive]}
+                onPress={() => setCatId('__fav')}
+              >
+                <Text style={[styles.catItemText, catId === '__fav' && styles.catItemTextActive]} numberOfLines={1}>
+                  ★ Favoritos ({favsCount})
+                </Text>
+              </TvTouchable>
+            ) : null}
+          </>
+        }
+        renderItem={({ item: c }) => (
           <TvTouchable
-            style={[styles.catItem, catId === '__fav' && styles.catItemActive]}
-            onPress={() => setCatId('__fav')}
-          >
-            <Text style={[styles.catItemText, catId === '__fav' && styles.catItemTextActive]} numberOfLines={1}>
-              ★ Favoritos ({favsCount})
-            </Text>
-          </TvTouchable>
-        ) : null}
-        {cats.map((c) => (
-          <TvTouchable
-            key={c.category_id}
             style={[styles.catItem, String(catId) === String(c.category_id) && styles.catItemActive]}
             onPress={() => onOpenCategory(c, setCatId)}
           >
@@ -447,8 +478,8 @@ function CatColumn({ cats, catId, setCatId, counts, showFavs, styles, visibleLiv
                 : ''}
             </Text>
           </TvTouchable>
-        ))}
-      </ScrollView>
+        )}
+      />
     </View>
   );
 }
@@ -484,6 +515,8 @@ function AppInner() {
   const [creds, setCreds] = useState(null);
   const [userInfo, setUserInfo] = useState(null);
   const [busy, setBusy] = useState(false);
+  // Progresso da leitura da lista M3U (0-100) ou null fora dela.
+  const [m3uProgress, setM3uProgress] = useState(null);
   const [error, setError] = useState('');
   const [booting, setBooting] = useState(true);
   // WhatsApp exibido na tela de login: vem do painel pelo código
@@ -844,11 +877,21 @@ function AppInner() {
   // Pré-calcula adulto/busca UMA vez por item. Antes cada filtro
   // procurava a categoria de cada item (lista grande = travava).
   function prepItems(cats, items) {
-    const adultIds = new Set(
-      (cats || []).filter((c) => catIsAdult(c)).map((c) => String(c.category_id))
-    );
+    const adultIds = new Set();
+    const knownIds = new Set();
+    (cats || []).forEach((c) => {
+      knownIds.add(String(c.category_id));
+      if (catIsAdult(c)) adultIds.add(String(c.category_id));
+    });
     (items || []).forEach((it) => {
-      it._adult = adultIds.has(String(it.category_id)) || isAdultCategoryName(it.category_name);
+      const id = String(it.category_id);
+      // Categoria conhecida decide sozinha; o nome do item só é
+      // consultado quando a categoria não está na lista.
+      it._adult = adultIds.has(id)
+        ? true
+        : knownIds.has(id)
+          ? false
+          : isAdultCategoryName(it.category_name);
       it._q = (it.name || '').toLowerCase();
     });
     return items;
@@ -869,22 +912,60 @@ function AppInner() {
     setSeriesLoaded(true);
   }
 
-  const M3U_CACHE_FILE = (FileSystem.documentDirectory || '') + 'm3u-cache.txt';
-  const M3U_CACHE_META = (FileSystem.documentDirectory || '') + 'm3u-cache-url.txt';
-  async function saveM3uCache(url, text) {
-    if (!text || !FileSystem.documentDirectory) return;
+  // Cache da lista M3U no aparelho (v2, compacto): abrir o app de
+  // novo NÃO relê nem reparseia o texto cru da lista (30 MB+ numa
+  // lista grande) — revive o JSON compacto, ~10x mais rápido. E a
+  // lista só é rebaixada em segundo plano se o cache tiver mais de
+  // 12h (antes baixava e reparseava TUDO a cada abertura, travando
+  // de novo logo depois de entrar). Recarregar na home força.
+  const M3U_CACHE_FILE = (FileSystem.documentDirectory || '') + 'm3u-cache-v2.json';
+  const M3U_CACHE_META = (FileSystem.documentDirectory || '') + 'm3u-cache-v2-meta.json';
+  const M3U_CACHE_OLD = (FileSystem.documentDirectory || '') + 'm3u-cache.txt';
+  const M3U_CACHE_OLD_META = (FileSystem.documentDirectory || '') + 'm3u-cache-url.txt';
+  const M3U_REFRESH_MS = 12 * 60 * 60 * 1000;
+
+  function m3uProgressCb() {
+    let last = -1;
+    return (pct) => {
+      if (pct === last) return;
+      last = pct;
+      setM3uProgress(pct);
+    };
+  }
+
+  async function saveM3uCache(url, parsed) {
+    if (!parsed || !FileSystem.documentDirectory) return;
     try {
-      await FileSystem.writeAsStringAsync(M3U_CACHE_FILE, text);
-      await FileSystem.writeAsStringAsync(M3U_CACHE_META, url);
+      await FileSystem.writeAsStringAsync(M3U_CACHE_FILE, serializeM3uCache(parsed));
+      await FileSystem.writeAsStringAsync(
+        M3U_CACHE_META,
+        JSON.stringify({ url, savedAt: Date.now(), total: parsed.total })
+      );
     } catch (e) { /* cache é bônus */ }
   }
+
+  // Devolve { parsed, savedAt } ou null.
   async function readM3uCache(url) {
     if (!FileSystem.documentDirectory) return null;
     try {
-      const savedUrl = await FileSystem.readAsStringAsync(M3U_CACHE_META);
+      const meta = JSON.parse(await FileSystem.readAsStringAsync(M3U_CACHE_META));
+      if (meta && meta.url === url) {
+        const parsed = reviveM3uCache(
+          await FileSystem.readAsStringAsync(M3U_CACHE_FILE)
+        );
+        if (parsed) return { parsed, savedAt: meta.savedAt || 0 };
+      }
+    } catch (e) { /* sem cache v2: tenta o antigo abaixo */ }
+    try {
+      // Migração do cache da v1.1.1 (texto cru): lê uma última vez
+      // em pedaços e já grava no formato compacto.
+      const savedUrl = await FileSystem.readAsStringAsync(M3U_CACHE_OLD_META);
       if (savedUrl !== url) return null;
-      const text = await FileSystem.readAsStringAsync(M3U_CACHE_FILE);
-      return parseCachedM3u(text);
+      const text = await FileSystem.readAsStringAsync(M3U_CACHE_OLD);
+      const parsed = await parseCachedM3uAsync(text, m3uProgressCb());
+      if (!parsed) return null;
+      saveM3uCache(url, parsed);
+      return { parsed, savedAt: Date.now() };
     } catch (e) {
       return null;
     }
@@ -896,16 +977,27 @@ function AppInner() {
     try {
       const url = normalizeM3uUrl(rawUrl);
       if (!url) throw new Error('Cole a URL da lista M3U.');
-      // Abertura com lista salva: usa o cache do aparelho na hora
-      // (sem esperar baixar tudo) e atualiza em segundo plano.
-      let parsed = silent ? await readM3uCache(url) : null;
-      if (parsed) {
-        fetchM3uPlaylist(url)
-          .then((fresh) => { saveM3uCache(url, fresh.rawText); applyM3uData(fresh); })
-          .catch(() => {});
+      // Abertura com lista salva: entra pelo cache compacto na hora.
+      // Só rebaixa em segundo plano (depois de entrar, sem travar)
+      // se o cache estiver velho (+12h) — e só troca a tela se a
+      // lista tiver mudado de tamanho.
+      let parsed = null;
+      const cached = silent ? await readM3uCache(url) : null;
+      if (cached) {
+        parsed = cached.parsed;
+        if (Date.now() - cached.savedAt > M3U_REFRESH_MS) {
+          setTimeout(() => {
+            fetchM3uPlaylist(url)
+              .then((fresh) => {
+                saveM3uCache(url, fresh);
+                if (fresh.total !== parsed.total) applyM3uData(fresh);
+              })
+              .catch(() => {});
+          }, 10000);
+        }
       } else {
-        parsed = await fetchM3uPlaylist(url);
-        saveM3uCache(url, parsed.rawText);
+        parsed = await fetchM3uPlaylist(url, 90000, m3uProgressCb());
+        saveM3uCache(url, parsed);
       }
       const listName = (name || '').trim() || 'Minha lista';
       const brand = {
@@ -937,17 +1029,26 @@ function AppInner() {
       throw e;
     } finally {
       setBusy(false);
+      setM3uProgress(null);
     }
   }
 
-  // Recarrega a lista M3U salva (botão Recarregar / seção vazia).
+  // Recarrega a lista M3U salva (botão Recarregar / seção vazia):
+  // baixa de novo na hora, com progresso, e renova o cache.
   async function reloadM3u() {
     if (!creds || creds.mode !== 'm3u') return null;
-    const parsed = await fetchM3uPlaylist(creds.m3uUrl);
-    saveM3uCache(creds.m3uUrl, parsed.rawText);
-    applyM3uData(parsed);
-    setUserInfo({ username: creds.name || 'Minha lista', m3uTotal: parsed.total });
-    return { categories: parsed.live.categories, streams: parsed.live.streams };
+    try {
+      const parsed = await fetchM3uPlaylist(creds.m3uUrl, 90000, (pct) => {
+        setM3uProgress(pct);
+        setHomeNotice('Atualizando lista... ' + pct + '%');
+      });
+      saveM3uCache(creds.m3uUrl, parsed);
+      applyM3uData(parsed);
+      setUserInfo({ username: creds.name || 'Minha lista', m3uTotal: parsed.total });
+      return { categories: parsed.live.categories, streams: parsed.live.streams };
+    } finally {
+      setM3uProgress(null);
+    }
   }
 
   // Top 10 da semana (TMDB): filmes e séries em alta, para o carrossel
@@ -1491,13 +1592,13 @@ function AppInner() {
     return list;
   }, [seriesItems, seriesCatId, seriesSearch, showAdult, seriesCats]);
 
-  const favChannels = useMemo(
-    () =>
-      liveItems.filter(
-        (it) => favs.includes(String(it.stream_id)) && (showAdult || !itemIsAdult(it, liveCats))
-      ),
-    [liveItems, favs, showAdult, liveCats]
-  );
+  const favChannels = useMemo(() => {
+    if (!favs.length) return [];
+    const favSet = new Set(favs.map(String));
+    return liveItems.filter(
+      (it) => favSet.has(String(it.stream_id)) && (showAdult || !itemIsAdult(it, liveCats))
+    );
+  }, [liveItems, favs, showAdult, liveCats]);
 
 
   const liveCatCounts = useMemo(() => {
@@ -1826,6 +1927,9 @@ function AppInner() {
       <SafeAreaView style={[styles.container, styles.center]}>
         <ActivityIndicator size="large" color={GOLD} />
         <Text style={styles.bootText}>{APP_NAME}</Text>
+        {m3uProgress != null ? (
+          <Text style={styles.bootText}>Carregando lista... {m3uProgress}%</Text>
+        ) : null}
       </SafeAreaView>
     );
   }
@@ -2097,7 +2201,9 @@ function AppInner() {
               }}
             >
               {busy ? (
-                <ActivityIndicator color={NAVY} />
+                <Text style={styles.btnText}>
+                  {m3uProgress != null ? `CARREGANDO LISTA... ${m3uProgress}%` : 'CARREGANDO...'}
+                </Text>
               ) : (
                 <Text style={styles.btnText}>{loginMode === 'm3u' ? 'CARREGAR LISTA' : 'ENTRAR'}</Text>
               )}
