@@ -58,8 +58,9 @@ export function formatWhatsapp(value) {
 // do painel (ou null/'' quando não configurado ou sem conexão).
 export function resolveDisplayWhatsapp(panelWhatsapp, appCode) {
   const fromPanel = normalizeWhatsapp(panelWhatsapp);
-  if (fromPanel) return fromPanel;
-  if ((appCode || APP_CODE) === MODEL_APP_CODE) return OWNER_WHATSAPP;
+  // Pedido do dono (2026-12-16): o contato dele NÃO aparece no app,
+  // nem vindo do painel. Só número de revendedor diferente do dele.
+  if (fromPanel && fromPanel !== OWNER_WHATSAPP) return fromPanel;
   return '';
 }
 

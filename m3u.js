@@ -77,11 +77,12 @@ export function episodeInfo(name) {
 }
 
 function urlPath(url) {
-  try {
-    return new URL(url).pathname.toLowerCase();
-  } catch (e) {
-    return String(url || '').toLowerCase();
-  }
+  // Sem new URL() por item (lista grande = dezenas de milhares):
+  // corta query/fragmento na mão, que é o que importa aqui.
+  let u = String(url || '').toLowerCase();
+  const q = u.search(/[?#]/);
+  if (q >= 0) u = u.slice(0, q);
+  return u;
 }
 
 function extOf(url) {
@@ -139,7 +140,10 @@ export function parseM3U(text) {
   const usedIds = new Set();
   let total = 0;
 
+  const catCache = { live: new Map(), vod: new Map(), series: new Map() };
   function categoryFor(section, groupName) {
+    const cached = catCache[section].get(groupName || '');
+    if (cached) return cached;
     // group-title pode trazer várias categorias separadas por ";"
     // (ex.: "Entertainment;Movies") — vale a primeira.
     const name = (groupName || '').split(';')[0].trim() || 'Sem categoria';
@@ -153,14 +157,16 @@ export function parseM3U(text) {
       catByKey[section].set(key, cat);
       sections[section].categories.push(cat);
     }
+    catCache[section].set(groupName || '', cat);
     return cat;
   }
 
   function uniqueId(url) {
-    let id = hashId(url);
+    const base = hashId(url);
+    let id = base;
     let n = 2;
     while (usedIds.has(id)) {
-      id = hashId(url) + '-' + n;
+      id = base + '-' + n;
       n += 1;
     }
     usedIds.add(id);
@@ -298,5 +304,13 @@ export async function fetchM3uPlaylist(rawUrl, timeoutMs = 60000) {
   if (!parsed.total) {
     throw new Error('A lista veio vazia — confira se o link está certo e ativo.');
   }
+  parsed.rawText = text; // p/ guardar em cache no aparelho
   return parsed;
+}
+
+// Lê a lista guardada em cache no aparelho (sem baixar de novo).
+export function parseCachedM3u(text) {
+  if (!text || !/#EXTM3U|#EXTINF/i.test(text.slice(0, 4096))) return null;
+  const parsed = parseM3U(text);
+  return parsed.total ? parsed : null;
 }

@@ -1,3 +1,4 @@
+// IBO v1.1.1 — lista M3U rápida (cache no aparelho + filtros pré-calculados), sem contato do dono, assinatura © Norte Coders.
 // IBO v1.1.0 — lista M3U direta no app (colar URL, sem painel),
 // além do login Xtream de antes. Nome exibido e icone IBO.
 // Universal, laranja #ea580c sobre
@@ -67,7 +68,7 @@ import {
   resolveDisplayWhatsapp,
 } from './panelClient';
 import * as Clipboard from 'expo-clipboard';
-import { fetchM3uPlaylist, normalizeM3uUrl } from './m3u';
+import { fetchM3uPlaylist, normalizeM3uUrl, parseCachedM3u } from './m3u';
 import appConfig from './app.json';
 
 // Versão exibida na tela inicial: lida do app.json (a mesma que define
@@ -188,6 +189,7 @@ function catIsAdult(cat) {
 // correspondente na lista (via category_id).
 function itemIsAdult(item, cats) {
   if (!item) return false;
+  if (item._adult != null) return item._adult;
   if (isAdultCategoryName(item.category_name)) return true;
   const cat = (cats || []).find((c) => String(c.category_id) === String(item.category_id));
   return catIsAdult(cat);
@@ -839,7 +841,23 @@ function AppInner() {
   // Entrada por LISTA M3U direta: cola a URL, o app baixa a lista,
   // separa canais/filmes/séries e salva a URL no aparelho (na próxima
   // abertura entra sozinho). Sem painel, sem cadastro.
+  // Pré-calcula adulto/busca UMA vez por item. Antes cada filtro
+  // procurava a categoria de cada item (lista grande = travava).
+  function prepItems(cats, items) {
+    const adultIds = new Set(
+      (cats || []).filter((c) => catIsAdult(c)).map((c) => String(c.category_id))
+    );
+    (items || []).forEach((it) => {
+      it._adult = adultIds.has(String(it.category_id)) || isAdultCategoryName(it.category_name);
+      it._q = (it.name || '').toLowerCase();
+    });
+    return items;
+  }
+
   function applyM3uData(parsed) {
+    prepItems(parsed.live.categories, parsed.live.streams);
+    prepItems(parsed.vod.categories, parsed.vod.streams);
+    prepItems(parsed.series.categories, parsed.series.streams);
     setLiveCats(parsed.live.categories);
     setLiveItems(parsed.live.streams);
     setLiveLoaded(true);
@@ -851,13 +869,44 @@ function AppInner() {
     setSeriesLoaded(true);
   }
 
+  const M3U_CACHE_FILE = (FileSystem.documentDirectory || '') + 'm3u-cache.txt';
+  const M3U_CACHE_META = (FileSystem.documentDirectory || '') + 'm3u-cache-url.txt';
+  async function saveM3uCache(url, text) {
+    if (!text || !FileSystem.documentDirectory) return;
+    try {
+      await FileSystem.writeAsStringAsync(M3U_CACHE_FILE, text);
+      await FileSystem.writeAsStringAsync(M3U_CACHE_META, url);
+    } catch (e) { /* cache é bônus */ }
+  }
+  async function readM3uCache(url) {
+    if (!FileSystem.documentDirectory) return null;
+    try {
+      const savedUrl = await FileSystem.readAsStringAsync(M3U_CACHE_META);
+      if (savedUrl !== url) return null;
+      const text = await FileSystem.readAsStringAsync(M3U_CACHE_FILE);
+      return parseCachedM3u(text);
+    } catch (e) {
+      return null;
+    }
+  }
+
   async function doM3uLogin(rawUrl, name, silent) {
     setError('');
     setBusy(true);
     try {
       const url = normalizeM3uUrl(rawUrl);
       if (!url) throw new Error('Cole a URL da lista M3U.');
-      const parsed = await fetchM3uPlaylist(url);
+      // Abertura com lista salva: usa o cache do aparelho na hora
+      // (sem esperar baixar tudo) e atualiza em segundo plano.
+      let parsed = silent ? await readM3uCache(url) : null;
+      if (parsed) {
+        fetchM3uPlaylist(url)
+          .then((fresh) => { saveM3uCache(url, fresh.rawText); applyM3uData(fresh); })
+          .catch(() => {});
+      } else {
+        parsed = await fetchM3uPlaylist(url);
+        saveM3uCache(url, parsed.rawText);
+      }
       const listName = (name || '').trim() || 'Minha lista';
       const brand = {
         login: listName,
@@ -895,6 +944,7 @@ function AppInner() {
   async function reloadM3u() {
     if (!creds || creds.mode !== 'm3u') return null;
     const parsed = await fetchM3uPlaylist(creds.m3uUrl);
+    saveM3uCache(creds.m3uUrl, parsed.rawText);
     applyM3uData(parsed);
     setUserInfo({ username: creds.name || 'Minha lista', m3uTotal: parsed.total });
     return { categories: parsed.live.categories, streams: parsed.live.streams };
@@ -950,7 +1000,7 @@ function AppInner() {
         getLiveStreams(creds.dns, creds.username, creds.password),
       ]);
       setLiveCats(categories);
-      setLiveItems(streams);
+      setLiveItems(prepItems(categories, streams));
       setLiveLoaded(true);
       return { categories, streams };
     } catch (e) {
@@ -973,7 +1023,7 @@ function AppInner() {
         getVodStreams(creds.dns, creds.username, creds.password),
       ]);
       setVodCats(categories);
-      setVodItems(streams);
+      setVodItems(prepItems(categories, streams));
       setVodLoaded(true);
     } catch (e) {
       setError(e.message || 'Falha ao carregar os filmes');
@@ -994,7 +1044,7 @@ function AppInner() {
         getSeries(creds.dns, creds.username, creds.password),
       ]);
       setSeriesCats(categories);
-      setSeriesItems(list);
+      setSeriesItems(prepItems(categories, list));
       setSeriesLoaded(true);
     } catch (e) {
       setError(e.message || 'Falha ao carregar as séries');
@@ -1407,9 +1457,10 @@ function AppInner() {
     let list = liveItems;
     if (!showAdult) list = list.filter((it) => !itemIsAdult(it, liveCats));
     if (q) {
-      list = list.filter((it) => (it.name || '').toLowerCase().includes(q));
+      list = list.filter((it) => (it._q || (it.name || '').toLowerCase()).includes(q));
     } else if (liveCatId === '__fav') {
-      list = list.filter((it) => favs.includes(String(it.stream_id)));
+      const favSet = new Set(favs.map(String));
+      list = list.filter((it) => favSet.has(String(it.stream_id)));
     } else if (liveCatId) {
       list = list.filter((it) => String(it.category_id) === String(liveCatId));
     }
@@ -1421,7 +1472,7 @@ function AppInner() {
     let list = vodItems;
     if (!showAdult) list = list.filter((it) => !itemIsAdult(it, vodCats));
     if (q) {
-      list = list.filter((it) => (it.name || '').toLowerCase().includes(q));
+      list = list.filter((it) => (it._q || (it.name || '').toLowerCase()).includes(q));
     } else if (vodCatId) {
       list = list.filter((it) => String(it.category_id) === String(vodCatId));
     }
@@ -1433,7 +1484,7 @@ function AppInner() {
     let list = seriesItems;
     if (!showAdult) list = list.filter((it) => !itemIsAdult(it, seriesCats));
     if (q) {
-      list = list.filter((it) => (it.name || '').toLowerCase().includes(q));
+      list = list.filter((it) => (it._q || (it.name || '').toLowerCase()).includes(q));
     } else if (seriesCatId) {
       list = list.filter((it) => String(it.category_id) === String(seriesCatId));
     }
@@ -1656,7 +1707,7 @@ function AppInner() {
             {cacheMsg ? <Text style={styles.settingsHint}>{cacheMsg}</Text> : null}
           </View>
           <Text style={styles.settingsVersion}>
-            {APP_NAME} • versão {APP_VERSION} • PIN adulto padrão 0000 (troque acima)
+            {APP_NAME} • versão {APP_VERSION} • PIN adulto padrão 0000 (troque acima){'\n'}© 2026 Norte Coders. Todos os direitos reservados.
           </Text>
         </ScrollView>
       </View>
@@ -1920,6 +1971,7 @@ function AppInner() {
             <Text style={styles.loginNote}>
               Seus dados ficam salvos só no seu celular. Nenhuma senha fica no aplicativo.
             </Text>
+            <Text style={styles.loginNote}>© 2026 Norte Coders. Todos os direitos reservados.</Text>
             </View>
             <View style={styles.loginForm}>
             <View style={styles.modeRow}>
@@ -2125,7 +2177,7 @@ function AppInner() {
               {validity}
               {userLine}
             </Text>
-            <Text style={styles.versionText}>v{APP_VERSION}</Text>
+            <Text style={styles.versionText}>v{APP_VERSION} • © 2026 Norte Coders</Text>
           </View>
         </View>
         {showThemes ? <SettingsPanel /> : null}
@@ -2333,7 +2385,11 @@ function AppInner() {
                 keyExtractor={(it) => String(it.stream_id)}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
-                removeClippedSubviews={false}
+                removeClippedSubviews
+                initialNumToRender={12}
+                maxToRenderPerBatch={12}
+                windowSize={7}
+                updateCellsBatchingPeriod={40}
                 ListEmptyComponent={<Text style={styles.empty}>Nenhum canal por aqui.</Text>}
                 renderItem={({ item }) => {
                   const active = selected && String(selected.stream_id) === String(item.stream_id);
@@ -2485,7 +2541,11 @@ function AppInner() {
                 keyExtractor={(it) => String(it.stream_id || it.series_id)}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
-                removeClippedSubviews={false}
+                removeClippedSubviews
+                initialNumToRender={12}
+                maxToRenderPerBatch={12}
+                windowSize={7}
+                updateCellsBatchingPeriod={40}
                 columnWrapperStyle={styles.gridRow}
                 ListEmptyComponent={<Text style={styles.empty}>Nada por aqui ainda.</Text>}
                 renderItem={({ item }) => (
